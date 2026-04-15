@@ -45,10 +45,16 @@ type ListGatewayRequestLogsReq struct {
 	PageSize    int    `form:"page_size"`
 }
 
-type ListChatRecordsReq struct {
-	Keyword     string `form:"keyword"`
-	InterfaceID uint   `form:"interface_id"`
-	StatusCode  int    `form:"status_code"`
-	Page        int    `form:"page"`
-	PageSize    int    `form:"page_size"`
+type ListConversationsReq struct {
+	Keyword      string `form:"keyword"`
+	InterfaceID  uint   `form:"interface_id"`
+	SourceClient string `form:"source_client"`
+	ContextType  string `form:"context_type"`
+	HasSummary   *bool  `form:"has_summary"`
+	Page         int    `form:"page"`
+	PageSize     int    `form:"page_size"`
+}
+
+type UpdateConversationReq struct {
+	Title string `json:"title" binding:"required"`
 }

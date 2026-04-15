@@ -74,27 +74,75 @@ export interface GatewayRequestLogListResp {
   page_size: number;
 }
 
-export interface ChatRecordItem {
+export interface ConversationItem {
   id: number;
   user_id: number;
   user_interface_id: number;
-  interface_type: InterfaceType;
-  request_method: string;
-  request_path: string;
-  model: string;
-  user_input: string;
-  model_output: string;
-  status_code: number;
-  duration_ms: number;
-  error_message: string;
+  title: string;
+  source_client: string;
+  source_protocol: string;
+  external_session_id: string;
+  context_type: string;
+  project_name: string;
+  workspace_path: string;
+  summary: string;
+  last_message_at: string;
   created_at: string;
+  updated_at: string;
+  message_count: number;
+  request_count: number;
+  last_message_preview: string;
 }
 
-export interface ChatRecordListResp {
-  list: ChatRecordItem[];
+export interface ConversationListResp {
+  list: ConversationItem[];
+  source_clients: string[];
   total: number;
   page: number;
   page_size: number;
+}
+
+export interface ConversationMessageItem {
+  id: number;
+  gateway_request_id?: number;
+  role: string;
+  source: string;
+  content: string;
+  content_redacted: string;
+  content_type: string;
+  tool_call_id: string;
+  sequence: number;
+  metadata: string;
+  created_at: string;
+}
+
+export interface GatewayRequestItem {
+  id: number;
+  request_path: string;
+  source_protocol: string;
+  target_protocol: string;
+  model: string;
+  stream: boolean;
+  status_code: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  latency_ms: number;
+  error_code: string;
+  error_message: string;
+  request_meta: string;
+  response_meta: string;
+  created_at: string;
+}
+
+export interface ConversationDetailResp {
+  conversation: ConversationItem;
+  messages: ConversationMessageItem[];
+  requests: GatewayRequestItem[];
+}
+
+export interface UpdateConversationReq {
+  title: string;
 }
 
 export interface GatewayDisplayConfigResp {
@@ -163,28 +211,50 @@ export async function getGatewayDisplayConfig(): Promise<GatewayDisplayConfigRes
   };
 }
 
-export async function listChatRecords(params?: {
+export async function listConversations(params?: {
   keyword?: string;
   interface_id?: number;
-  status_code?: number;
+  source_client?: string;
+  context_type?: string;
+  has_summary?: boolean;
   page?: number;
   page_size?: number;
-}): Promise<ChatRecordListResp> {
-  const { data } = await http.get<ApiEnvelope<ChatRecordListResp>>('/user/chat-records', {
+}): Promise<ConversationListResp> {
+  const { data } = await http.get<ApiEnvelope<ConversationListResp>>('/user/conversations', {
     params: {
       ...params,
       _ts: Date.now()
-    },
-    headers: {
-      'Cache-Control': 'no-cache',
-      Pragma: 'no-cache'
     }
   });
   const payload = data?.data;
   return {
     list: Array.isArray(payload?.list) ? payload.list : [],
+    source_clients: Array.isArray(payload?.source_clients) ? payload.source_clients : [],
     total: typeof payload?.total === 'number' ? payload.total : 0,
     page: typeof payload?.page === 'number' ? payload.page : (params?.page ?? 1),
     page_size: typeof payload?.page_size === 'number' ? payload.page_size : (params?.page_size ?? 20)
   };
+}
+
+export async function getConversationDetail(id: number): Promise<ConversationDetailResp> {
+  const { data } = await http.get<ApiEnvelope<ConversationDetailResp>>(`/user/conversations/${id}`);
+  return {
+    conversation: data?.data?.conversation as ConversationItem,
+    messages: Array.isArray(data?.data?.messages) ? data.data.messages : [],
+    requests: Array.isArray(data?.data?.requests) ? data.data.requests : []
+  };
+}
+
+export async function updateConversation(id: number, payload: UpdateConversationReq): Promise<ConversationItem> {
+  const { data } = await http.put<ApiEnvelope<ConversationItem>>(`/user/conversations/${id}`, payload);
+  return data.data;
+}
+
+export async function deleteConversation(id: number): Promise<void> {
+  await http.delete(`/user/conversations/${id}`);
+}
+
+export async function generateConversationSummary(id: number): Promise<ConversationItem> {
+  const { data } = await http.post<ApiEnvelope<ConversationItem>>(`/user/conversations/${id}/generate-summary`);
+  return data.data;
 }

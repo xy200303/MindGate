@@ -7,7 +7,7 @@ export const routePaths = {
   profile: '/profile',
   profileInterfaces: '/profile/interfaces',
   profileGatewayLogs: '/profile/gateway-logs',
-  profileChatRecords: '/profile/chat-records'
+  profileConversations: '/profile/conversations'
 } as const;
 
 export const adminRoutePaths = {
@@ -25,7 +25,7 @@ const protectedRoutes = new Set<string>([
   routePaths.profile,
   routePaths.profileInterfaces,
   routePaths.profileGatewayLogs,
-  routePaths.profileChatRecords,
+  routePaths.profileConversations,
   adminRoutePaths.root,
   adminRoutePaths.home,
   adminRoutePaths.systemUsers,

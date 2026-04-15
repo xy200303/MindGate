@@ -31,6 +31,14 @@ func (s *APIGatewayService) ForwardRequest(writer http.ResponseWriter, req *http
 		return err
 	}
 	requestInsight, _ := inspectPreparedRequestBody(req, target.InterfaceType, target.DefaultModel)
+	requestContext := buildRequestContextInsight(
+		req.Method,
+		req.URL.Path,
+		req.UserAgent(),
+		detectSourceClient(req),
+		detectProjectName(req),
+		detectWorkspacePath(req),
+	)
 
 	upstreamReq, err := http.NewRequestWithContext(req.Context(), req.Method, target.TargetURL, bodyReader)
 	if err != nil {
@@ -43,29 +51,20 @@ func (s *APIGatewayService) ForwardRequest(writer http.ResponseWriter, req *http
 
 	resp, err := s.httpClient.Do(upstreamReq)
 	if err != nil {
-		s.logGatewayRequest(target, req.Method, req.URL.Path, 0, time.Since(startedAt), err.Error(), requestInsight)
-		s.logChatRecord(target, req.Method, req.URL.Path, 0, time.Since(startedAt), err.Error(), requestInsight, ChatResponseInsight{})
+		s.enqueueGatewayLog(requestContext, target, 0, time.Since(startedAt), err.Error(), requestInsight, ChatResponseInsight{})
 		return fmt.Errorf("upstream request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
-	rawResponse, err := io.ReadAll(resp.Body)
-	if err != nil {
-		s.logGatewayRequest(target, req.Method, req.URL.Path, resp.StatusCode, time.Since(startedAt), err.Error(), requestInsight)
-		s.logChatRecord(target, req.Method, req.URL.Path, resp.StatusCode, time.Since(startedAt), err.Error(), requestInsight, ChatResponseInsight{})
-		return fmt.Errorf("failed to read upstream response: %w", err)
-	}
-	responseInsight := inspectResponseBody(rawResponse, resp.Header.Get("Content-Type"), target.InterfaceType)
-
 	copyResponseHeaders(writer.Header(), resp.Header)
 	writer.WriteHeader(resp.StatusCode)
-	if _, err := writer.Write(rawResponse); err != nil {
-		s.logGatewayRequest(target, req.Method, req.URL.Path, resp.StatusCode, time.Since(startedAt), err.Error(), requestInsight)
-		s.logChatRecord(target, req.Method, req.URL.Path, resp.StatusCode, time.Since(startedAt), err.Error(), requestInsight, responseInsight)
-		return fmt.Errorf("failed to stream upstream response: %w", err)
+	rawResponse, err := streamResponseBody(writer, resp.Body, maxCapturedResponseBytes)
+	responseInsight := inspectResponseBody(rawResponse, resp.Header.Get("Content-Type"), target.InterfaceType)
+	if err != nil {
+		s.enqueueGatewayLog(requestContext, target, resp.StatusCode, time.Since(startedAt), err.Error(), requestInsight, responseInsight)
+		return fmt.Errorf("failed to proxy upstream response: %w", err)
 	}
-	s.logGatewayRequest(target, req.Method, req.URL.Path, resp.StatusCode, time.Since(startedAt), "", requestInsight)
-	s.logChatRecord(target, req.Method, req.URL.Path, resp.StatusCode, time.Since(startedAt), "", requestInsight, responseInsight)
+	s.enqueueGatewayLog(requestContext, target, resp.StatusCode, time.Since(startedAt), "", requestInsight, responseInsight)
 	return nil
 }
 
@@ -188,7 +187,7 @@ func (s *APIGatewayService) resolveInterfaceTargetForUser(userID uint, interface
 	}, nil
 }
 
-func (s *APIGatewayService) logGatewayRequest(target *GatewayTarget, requestMethod string, requestPath string, statusCode int, duration time.Duration, errorMessage string, insight GatewayRequestInsight) {
+func (s *APIGatewayService) logGatewayRequestSync(target *GatewayTarget, requestMethod string, requestPath string, statusCode int, duration time.Duration, errorMessage string, insight GatewayRequestInsight) {
 	if s.logRepo == nil || target == nil {
 		return
 	}
@@ -207,10 +206,8 @@ func (s *APIGatewayService) logGatewayRequest(target *GatewayTarget, requestMeth
 	})
 }
 
-func (s *APIGatewayService) logChatRecord(
+func (s *APIGatewayService) logChatRecordSync(
 	target *GatewayTarget,
-	requestMethod string,
-	requestPath string,
 	statusCode int,
 	duration time.Duration,
 	errorMessage string,
@@ -221,25 +218,64 @@ func (s *APIGatewayService) logChatRecord(
 		return
 	}
 
-	userInput := truncateText(normalizeWhitespace(strings.Join(requestInsight.Inputs, "\n")), 10000)
-	modelOutput := truncateText(normalizeWhitespace(responseInsight.Output), 20000)
-	if userInput == "" && modelOutput == "" && strings.TrimSpace(errorMessage) == "" {
+	if len(requestInsight.Messages) == 0 && strings.TrimSpace(responseInsight.Output) == "" && strings.TrimSpace(errorMessage) == "" {
 		return
 	}
 
-	_ = s.chatRepo.Create(&entities.ChatRecord{
-		UserID:          target.UserID,
-		UserInterfaceID: target.InterfaceID,
-		InterfaceType:   target.InterfaceType,
-		RequestMethod:   requestMethod,
-		RequestPath:     requestPath,
-		Model:           firstNonEmpty(requestInsight.Model, responseInsight.Model, target.DefaultModel),
-		UserInput:       userInput,
-		ModelOutput:     modelOutput,
-		StatusCode:      statusCode,
-		DurationMS:      duration.Milliseconds(),
-		ErrorMessage:    truncateText(errorMessage, 512),
-	})
+	if len(requestInsight.Messages) == 0 && (strings.TrimSpace(responseInsight.Output) != "" || strings.TrimSpace(errorMessage) != "") {
+		requestInsight.Messages = []ChatMessage{{
+			Role:    "user",
+			Source:  "request",
+			Content: "",
+		}}
+	}
+
+	existingRecords, err := s.chatRepo.ListRecentByUserInterface(target.UserID, target.InterfaceID, 500)
+	if err != nil {
+		return
+	}
+
+	existingSequence := reconstructChatMessageSequence(existingRecords)
+	overlap := countChatMessagePrefixOverlap(existingSequence, requestInsight.Messages)
+	newMessages := requestInsight.Messages[overlap:]
+
+	createdRecords := make([]*entities.ChatRecord, 0, len(newMessages))
+	for _, message := range newMessages {
+		if message.Role == "assistant" {
+			continue
+		}
+
+		record := &entities.ChatRecord{
+			UserID:          target.UserID,
+			UserInterfaceID: target.InterfaceID,
+			InterfaceType:   target.InterfaceType,
+			ChatSessionID:   requestInsight.ChatSessionID,
+			Model:           firstNonEmpty(requestInsight.Model, responseInsight.Model, target.DefaultModel),
+			Role:            message.Role,
+			Source:          message.Source,
+			Content:         truncateText(normalizeWhitespace(message.Content), 10000),
+			StatusCode:      statusCode,
+			DurationMS:      duration.Milliseconds(),
+			ErrorMessage:    truncateText(errorMessage, 512),
+		}
+		if err := s.chatRepo.Create(record); err != nil {
+			return
+		}
+		createdRecords = append(createdRecords, record)
+	}
+
+	responseTarget := findChatResponseTarget(createdRecords, existingRecords)
+	if responseTarget == nil {
+		return
+	}
+
+	responseTarget.Model = firstNonEmpty(requestInsight.Model, responseInsight.Model, target.DefaultModel)
+	responseTarget.ChatSessionID = firstNonEmpty(requestInsight.ChatSessionID, responseTarget.ChatSessionID)
+	responseTarget.ModelOutput = truncateText(normalizeWhitespace(responseInsight.Output), 20000)
+	responseTarget.StatusCode = statusCode
+	responseTarget.DurationMS = duration.Milliseconds()
+	responseTarget.ErrorMessage = truncateText(errorMessage, 512)
+	_ = s.chatRepo.Update(responseTarget)
 }
 
 func inspectPreparedRequestBody(req *http.Request, interfaceType string, fallbackModel string) (GatewayRequestInsight, error) {
@@ -262,4 +298,63 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func reconstructChatMessageSequence(records []entities.ChatRecord) []ChatMessage {
+	sequence := make([]ChatMessage, 0, len(records)*2)
+	for _, record := range records {
+		if strings.TrimSpace(record.Content) != "" {
+			sequence = append(sequence, ChatMessage{
+				Role:    normalizeMessageRole(record.Role),
+				Source:  normalizeMessageSource(record.Source),
+				Content: normalizeWhitespace(record.Content),
+			})
+		}
+		if strings.TrimSpace(record.ModelOutput) != "" {
+			sequence = append(sequence, ChatMessage{
+				Role:    "assistant",
+				Source:  "model",
+				Content: normalizeWhitespace(record.ModelOutput),
+			})
+		}
+	}
+	return sequence
+}
+
+func countChatMessagePrefixOverlap(existing []ChatMessage, incoming []ChatMessage) int {
+	limit := len(existing)
+	if len(incoming) < limit {
+		limit = len(incoming)
+	}
+
+	for index := 0; index < limit; index++ {
+		if !chatMessagesEqual(existing[index], incoming[index]) {
+			return index
+		}
+	}
+	return limit
+}
+
+func chatMessagesEqual(left ChatMessage, right ChatMessage) bool {
+	return normalizeMessageRole(left.Role) == normalizeMessageRole(right.Role) &&
+		normalizeWhitespace(left.Content) == normalizeWhitespace(right.Content)
+}
+
+func findChatResponseTarget(created []*entities.ChatRecord, existing []entities.ChatRecord) *entities.ChatRecord {
+	for index := len(created) - 1; index >= 0; index-- {
+		if created[index].Role == "user" || created[index].Role == "tool" {
+			return created[index]
+		}
+	}
+	if len(created) > 0 {
+		return created[len(created)-1]
+	}
+
+	for index := len(existing) - 1; index >= 0; index-- {
+		record := existing[index]
+		if record.Role == "user" || record.Role == "tool" {
+			return &record
+		}
+	}
+	return nil
 }

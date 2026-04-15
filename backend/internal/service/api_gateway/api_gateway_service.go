@@ -19,7 +19,11 @@ type APIGatewayService struct {
 	userInterfaceRepo *apigatewayrepo.UserInterfaceRepository
 	logRepo           *apigatewayrepo.GatewayRequestLogRepository
 	chatRepo          *apigatewayrepo.ChatRecordRepository
+	conversationRepo  *apigatewayrepo.ConversationRepository
+	messageRepo       *apigatewayrepo.ConversationMessageRepository
+	requestRepo       *apigatewayrepo.GatewayRequestRepository
 	httpClient        *http.Client
+	logQueue          chan gatewayLogTask
 }
 
 func NewAPIGatewayService(
@@ -27,16 +31,25 @@ func NewAPIGatewayService(
 	userInterfaceRepo *apigatewayrepo.UserInterfaceRepository,
 	logRepo *apigatewayrepo.GatewayRequestLogRepository,
 	chatRepo *apigatewayrepo.ChatRecordRepository,
+	conversationRepo *apigatewayrepo.ConversationRepository,
+	messageRepo *apigatewayrepo.ConversationMessageRepository,
+	requestRepo *apigatewayrepo.GatewayRequestRepository,
 ) *APIGatewayService {
-	return &APIGatewayService{
+	service := &APIGatewayService{
+		logQueue:          make(chan gatewayLogTask, gatewayLogQueueSize),
 		cfg:               cfg,
 		userInterfaceRepo: userInterfaceRepo,
 		logRepo:           logRepo,
 		chatRepo:          chatRepo,
+		conversationRepo:  conversationRepo,
+		messageRepo:       messageRepo,
+		requestRepo:       requestRepo,
 		httpClient: &http.Client{
 			Timeout: time.Duration(cfg.MindGateUpstreamTimeoutSec) * time.Second,
 		},
 	}
+	service.startAsyncLogWorker()
+	return service
 }
 
 func (s *APIGatewayService) ListInterfaces(userID uint) ([]response.UserInterfaceResp, error) {
@@ -276,7 +289,13 @@ func (s *APIGatewayService) ListGatewayRequestLogs(userID uint, req requests.Lis
 	}, nil
 }
 
-func (s *APIGatewayService) ListChatRecords(userID uint, req requests.ListChatRecordsReq) (*response.ChatRecordListResp, error) {
+func (s *APIGatewayService) GetGatewayDisplayConfig() *response.GatewayDisplayConfigResp {
+	return &response.GatewayDisplayConfigResp{
+		GatewayBaseURL: strings.TrimRight(strings.TrimSpace(s.cfg.PublicBackendBaseURL), "/"),
+	}
+}
+
+func (s *APIGatewayService) ListConversations(userID uint, req requests.ListConversationsReq) (*response.ConversationListResp, error) {
 	page := req.Page
 	if page <= 0 {
 		page = 1
@@ -289,40 +308,205 @@ func (s *APIGatewayService) ListChatRecords(userID uint, req requests.ListChatRe
 		pageSize = 100
 	}
 
-	items, total, err := s.chatRepo.ListByUserID(userID, req.InterfaceID, req.Keyword, req.StatusCode, page, pageSize)
+	items, total, err := s.conversationRepo.ListByUserID(
+		userID,
+		req.InterfaceID,
+		req.SourceClient,
+		req.ContextType,
+		req.HasSummary,
+		req.Keyword,
+		page,
+		pageSize,
+	)
 	if err != nil {
 		return nil, err
 	}
 
-	list := make([]response.ChatRecordResp, 0, len(items))
+	conversationIDs := make([]uint, 0, len(items))
 	for _, item := range items {
-		list = append(list, response.ChatRecordResp{
-			ID:              item.ID,
-			UserID:          item.UserID,
-			UserInterfaceID: item.UserInterfaceID,
-			InterfaceType:   item.InterfaceType,
-			RequestMethod:   item.RequestMethod,
-			RequestPath:     item.RequestPath,
-			Model:           item.Model,
-			UserInput:       item.UserInput,
-			ModelOutput:     item.ModelOutput,
-			StatusCode:      item.StatusCode,
-			DurationMS:      item.DurationMS,
-			ErrorMessage:    item.ErrorMessage,
-			CreatedAt:       item.CreatedAt.Format(time.RFC3339),
-		})
+		conversationIDs = append(conversationIDs, item.ID)
 	}
 
-	return &response.ChatRecordListResp{
-		List:     list,
-		Total:    total,
-		Page:     page,
-		PageSize: pageSize,
+	messageCounts, _ := s.messageRepo.CountByConversationIDs(conversationIDs)
+	requestCounts, _ := s.requestRepo.CountByConversationIDs(conversationIDs)
+	latestMessages, _ := s.messageRepo.ListLatestByConversationIDs(conversationIDs)
+
+	list := make([]response.ConversationResp, 0, len(items))
+	for _, item := range items {
+		lastPreview := ""
+		if latestMessage, ok := latestMessages[item.ID]; ok {
+			lastPreview = truncateText(strings.TrimSpace(latestMessage.Content), 160)
+		}
+		list = append(list, mapConversationResp(item, messageCounts[item.ID], requestCounts[item.ID], lastPreview))
+	}
+
+	sourceClients, _ := s.conversationRepo.ListSourceClientsByUserID(userID)
+
+	return &response.ConversationListResp{
+		List:          list,
+		SourceClients: sourceClients,
+		Total:         total,
+		Page:          page,
+		PageSize:      pageSize,
 	}, nil
 }
 
-func (s *APIGatewayService) GetGatewayDisplayConfig() *response.GatewayDisplayConfigResp {
-	return &response.GatewayDisplayConfigResp{
-		GatewayBaseURL: strings.TrimRight(strings.TrimSpace(s.cfg.PublicBackendBaseURL), "/"),
+func (s *APIGatewayService) GetConversationDetail(userID uint, conversationID uint) (*response.ConversationDetailResp, error) {
+	item, err := s.conversationRepo.FindByIDForUser(conversationID, userID)
+	if err != nil {
+		return nil, fmt.Errorf("conversation not found")
 	}
+
+	messageCount, _ := s.messageRepo.CountByConversation(item.ID)
+	requestCount, _ := s.requestRepo.CountByConversation(item.ID)
+	lastPreview := ""
+
+	messages, err := s.messageRepo.ListByConversation(item.ID)
+	if err != nil {
+		return nil, err
+	}
+	if len(messages) > 0 {
+		lastPreview = truncateText(strings.TrimSpace(messages[len(messages)-1].Content), 160)
+	}
+
+	requestsList, err := s.requestRepo.ListByConversation(item.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	respMessages := make([]response.ConversationMessageResp, 0, len(messages))
+	for _, message := range messages {
+		respMessages = append(respMessages, response.ConversationMessageResp{
+			ID:               message.ID,
+			GatewayRequestID: message.GatewayRequestID,
+			Role:             message.Role,
+			Source:           message.Source,
+			Content:          message.Content,
+			ContentRedacted:  message.ContentRedacted,
+			ContentType:      message.ContentType,
+			ToolCallID:       message.ToolCallID,
+			Sequence:         message.Sequence,
+			Metadata:         message.Metadata,
+			CreatedAt:        message.CreatedAt.Format(time.RFC3339),
+		})
+	}
+
+	respRequests := make([]response.GatewayRequestResp, 0, len(requestsList))
+	for _, requestItem := range requestsList {
+		respRequests = append(respRequests, response.GatewayRequestResp{
+			ID:               requestItem.ID,
+			RequestPath:      requestItem.RequestPath,
+			SourceProtocol:   requestItem.SourceProtocol,
+			TargetProtocol:   requestItem.TargetProtocol,
+			Model:            requestItem.Model,
+			Stream:           requestItem.Stream,
+			StatusCode:       requestItem.StatusCode,
+			PromptTokens:     requestItem.PromptTokens,
+			CompletionTokens: requestItem.CompletionTokens,
+			TotalTokens:      requestItem.TotalTokens,
+			LatencyMS:        requestItem.LatencyMS,
+			ErrorCode:        requestItem.ErrorCode,
+			ErrorMessage:     requestItem.ErrorMessage,
+			RequestMeta:      requestItem.RequestMeta,
+			ResponseMeta:     requestItem.ResponseMeta,
+			CreatedAt:        requestItem.CreatedAt.Format(time.RFC3339),
+		})
+	}
+
+	return &response.ConversationDetailResp{
+		Conversation: mapConversationResp(*item, messageCount, requestCount, lastPreview),
+		Messages:     respMessages,
+		Requests:     respRequests,
+	}, nil
+}
+
+func mapConversationResp(item entities.Conversation, messageCount int64, requestCount int64, lastPreview string) response.ConversationResp {
+	return response.ConversationResp{
+		ID:                 item.ID,
+		UserID:             item.UserID,
+		UserInterfaceID:    item.UserInterfaceID,
+		Title:              item.Title,
+		SourceClient:       item.SourceClient,
+		SourceProtocol:     item.SourceProtocol,
+		ExternalSessionID:  item.ExternalSessionID,
+		ContextType:        item.ContextType,
+		ProjectName:        item.ProjectName,
+		WorkspacePath:      item.WorkspacePath,
+		Summary:            item.Summary,
+		LastMessageAt:      item.LastMessageAt.Format(time.RFC3339),
+		CreatedAt:          item.CreatedAt.Format(time.RFC3339),
+		UpdatedAt:          item.UpdatedAt.Format(time.RFC3339),
+		MessageCount:       messageCount,
+		RequestCount:       requestCount,
+		LastMessagePreview: lastPreview,
+	}
+}
+
+func (s *APIGatewayService) UpdateConversationTitle(userID uint, conversationID uint, req requests.UpdateConversationReq) (*response.ConversationResp, error) {
+	item, err := s.conversationRepo.FindByIDForUser(conversationID, userID)
+	if err != nil {
+		return nil, fmt.Errorf("conversation not found")
+	}
+
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		return nil, fmt.Errorf("title is required")
+	}
+
+	item.Title = truncateText(title, 255)
+	if err := s.conversationRepo.Update(item); err != nil {
+		return nil, err
+	}
+
+	messageCount, _ := s.messageRepo.CountByConversation(item.ID)
+	requestCount, _ := s.requestRepo.CountByConversation(item.ID)
+	lastPreview := ""
+	if messages, err := s.messageRepo.ListRecentByConversation(item.ID, 1); err == nil && len(messages) > 0 {
+		lastPreview = truncateText(strings.TrimSpace(messages[0].Content), 160)
+	}
+
+	resp := mapConversationResp(*item, messageCount, requestCount, lastPreview)
+	return &resp, nil
+}
+
+func (s *APIGatewayService) DeleteConversation(userID uint, conversationID uint) error {
+	item, err := s.conversationRepo.FindByIDForUser(conversationID, userID)
+	if err != nil {
+		return fmt.Errorf("conversation not found")
+	}
+
+	if err := s.messageRepo.DeleteByConversation(item.ID); err != nil {
+		return err
+	}
+	if err := s.requestRepo.DeleteByConversation(item.ID); err != nil {
+		return err
+	}
+	return s.conversationRepo.Delete(item.ID, userID)
+}
+
+func (s *APIGatewayService) GenerateConversationSummary(userID uint, conversationID uint) (*response.ConversationResp, error) {
+	item, err := s.conversationRepo.FindByIDForUser(conversationID, userID)
+	if err != nil {
+		return nil, fmt.Errorf("conversation not found")
+	}
+
+	messages, err := s.messageRepo.ListByConversation(item.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	item.Summary = buildConversationSummary(messages)
+	if err := s.conversationRepo.Update(item); err != nil {
+		return nil, err
+	}
+
+	messageCount, _ := s.messageRepo.CountByConversation(item.ID)
+	requestCount, _ := s.requestRepo.CountByConversation(item.ID)
+	lastPreview := ""
+	if len(messages) > 0 {
+		lastPreview = truncateText(strings.TrimSpace(messages[len(messages)-1].Content), 160)
+	}
+
+	resp := mapConversationResp(*item, messageCount, requestCount, lastPreview)
+	return &resp, nil
 }

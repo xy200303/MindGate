@@ -10,7 +10,7 @@ export const profileSectionPaths = {
   profile: routePaths.profile,
   interfaces: routePaths.profileInterfaces,
   gatewayLogs: routePaths.profileGatewayLogs,
-  chatRecords: routePaths.profileChatRecords
+  conversations: routePaths.profileConversations
 } as const;
 
 export type ProfileSectionKey = keyof typeof profileSectionPaths;
@@ -27,19 +27,27 @@ export function ProfileShell({ activeKey, children }: { activeKey: ProfileSectio
       icon: <UserOutlined />
     },
     {
-      key: 'interfaces',
+      key: 'apiGateway',
       label: t('profile.menuInterfaces'),
       icon: <ApiOutlined />
-    },
-    {
-      key: 'gatewayLogs',
-      label: t('profile.menuGatewayLogs'),
-      icon: <HistoryOutlined />
-    },
-    {
-      key: 'chatRecords',
-      label: t('profile.menuChatRecords'),
-      icon: <MessageOutlined />
+      ,
+      children: [
+        {
+          key: 'interfaces',
+          label: t('profile.menuInterfaceConfig'),
+          icon: <ApiOutlined />
+        },
+        {
+          key: 'gatewayLogs',
+          label: t('profile.menuGatewayLogs'),
+          icon: <HistoryOutlined />
+        },
+        {
+          key: 'conversations',
+          label: t('profile.menuConversations'),
+          icon: <MessageOutlined />
+        }
+      ]
     }
   ];
 

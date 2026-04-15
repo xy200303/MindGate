@@ -55,6 +55,9 @@ func NewAppContext(cfg *config.Config, db *gorm.DB, redis *redis.Client) (*AppCo
 	userInterfaceRepo := apigatewayrepo.NewUserInterfaceRepository(db)
 	gatewayLogRepo := apigatewayrepo.NewGatewayRequestLogRepository(db)
 	chatRecordRepo := apigatewayrepo.NewChatRecordRepository(db)
+	conversationRepo := apigatewayrepo.NewConversationRepository(db)
+	conversationMessageRepo := apigatewayrepo.NewConversationMessageRepository(db)
+	gatewayRequestRepo := apigatewayrepo.NewGatewayRequestRepository(db)
 	fileRepo := filerepo.NewFileRepository(db)
 	roleRepo := rolerepo.NewRoleRepository(db)
 	cfgRepo := systemrepo.NewSystemConfigRepository(db)
@@ -71,7 +74,15 @@ func NewAppContext(cfg *config.Config, db *gorm.DB, redis *redis.Client) (*AppCo
 	fileService := filesvc.NewFileService(cfg, fileRepo, fileStorageService, cfgRepo)
 	authService := authsvc.NewAuthService(cfg, userRepo, roleRepo, refreshRepo, smsService, casbinService, fileService)
 	userService := usersvc.NewUserService(cfg, userRepo, smsService, casbinService, fileService)
-	apiGatewayService := apigatewaysvc.NewAPIGatewayService(cfg, userInterfaceRepo, gatewayLogRepo, chatRecordRepo)
+	apiGatewayService := apigatewaysvc.NewAPIGatewayService(
+		cfg,
+		userInterfaceRepo,
+		gatewayLogRepo,
+		chatRecordRepo,
+		conversationRepo,
+		conversationMessageRepo,
+		gatewayRequestRepo,
+	)
 	adminService := adminsvc.NewAdminService(userRepo, fileRepo, roleRepo, cfgRepo, auditRepo, casbinService, redis, fileService)
 	fileService.StartCleanupWorker(context.Background())
 
@@ -150,7 +161,11 @@ func SetupRouter(app *AppContext) *gin.Engine {
 				user.POST("/interfaces/:id/regenerate-key", app.APIGatewayController.RegenerateInterfaceGatewayKey)
 				user.POST("/interfaces/:id/test", app.APIGatewayController.TestInterfaceConnection)
 				user.GET("/gateway-logs", app.APIGatewayController.ListGatewayRequestLogs)
-				user.GET("/chat-records", app.APIGatewayController.ListChatRecords)
+				user.GET("/conversations", app.APIGatewayController.ListConversations)
+				user.GET("/conversations/:id", app.APIGatewayController.GetConversationDetail)
+				user.PUT("/conversations/:id", app.APIGatewayController.UpdateConversation)
+				user.DELETE("/conversations/:id", app.APIGatewayController.DeleteConversation)
+				user.POST("/conversations/:id/generate-summary", app.APIGatewayController.GenerateConversationSummary)
 				user.GET("/gateway-display-config", app.APIGatewayController.GetGatewayDisplayConfig)
 				user.POST("/files/upload", app.FileController.UploadFile)
 				user.POST("/files/direct/init", app.FileController.InitDirectUpload)

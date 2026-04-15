@@ -21,8 +21,15 @@ func AutoMigrateAndSeed(db *gorm.DB, app *routes.AppContext) error {
 		&entities.UserInterface{},
 		&entities.GatewayRequestLog{},
 		&entities.ChatRecord{},
+		&entities.Conversation{},
+		&entities.ConversationMessage{},
+		&entities.GatewayRequest{},
 	); err != nil {
 		return fmt.Errorf("auto migrate failed: %w", err)
+	}
+
+	if err := repairChatRecordSchema(db); err != nil {
+		return fmt.Errorf("repair chat_records schema failed: %w", err)
 	}
 
 	userRole := entities.Role{Name: "user", DisplayName: "User", Description: "default user role"}
@@ -44,6 +51,25 @@ func AutoMigrateAndSeed(db *gorm.DB, app *routes.AppContext) error {
 
 	if err := seedSystemConfigs(db); err != nil {
 		return err
+	}
+
+	return nil
+}
+
+func repairChatRecordSchema(db *gorm.DB) error {
+	migrator := db.Migrator()
+
+	legacyColumns := []string{
+		"request_method",
+		"request_path",
+	}
+
+	for _, column := range legacyColumns {
+		if migrator.HasColumn(&entities.ChatRecord{}, column) {
+			if err := migrator.DropColumn(&entities.ChatRecord{}, column); err != nil {
+				return err
+			}
+		}
 	}
 
 	return nil

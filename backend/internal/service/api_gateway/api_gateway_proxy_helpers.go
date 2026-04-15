@@ -232,14 +232,25 @@ func truncateText(value string, maxLen int) string {
 	return value[:maxLen]
 }
 
+type ChatMessage struct {
+	Role    string
+	Source  string
+	Content string
+}
+
 type GatewayRequestInsight struct {
-	Model  string
-	Inputs []string
+	Model         string
+	ChatSessionID string
+	Messages      []ChatMessage
+	Stream        bool
 }
 
 type ChatResponseInsight struct {
-	Model  string
-	Output string
+	Model            string
+	Output           string
+	PromptTokens     int
+	CompletionTokens int
+	TotalTokens      int
 }
 
 func extractGatewayRequestInsight(rawBody []byte, interfaceType string, fallbackModel string) GatewayRequestInsight {
@@ -259,17 +270,66 @@ func extractGatewayRequestInsight(rawBody []byte, interfaceType string, fallback
 		insight.Model = strings.TrimSpace(model)
 	}
 
-	insight.Inputs = collectPayloadSnippets(payload, interfaceType)
+	insight.ChatSessionID = extractChatSessionID(payload)
+	insight.Messages = collectPayloadMessages(payload, interfaceType)
+	insight.Stream = extractStreamFlag(payload)
 	return insight
 }
 
-func collectPayloadSnippets(payload map[string]interface{}, interfaceType string) []string {
-	var snippets []string
+func extractStreamFlag(payload map[string]interface{}) bool {
+	if payload == nil {
+		return false
+	}
 
-	appendSnippet := func(value string) {
+	if value, ok := payload["stream"].(bool); ok {
+		return value
+	}
+	if generationConfig, ok := payload["generationConfig"].(map[string]interface{}); ok {
+		if value, ok := generationConfig["stream"].(bool); ok {
+			return value
+		}
+	}
+	return false
+}
+
+func extractChatSessionID(payload map[string]interface{}) string {
+	candidateKeys := []string{
+		"chat_session_id",
+		"session_id",
+		"conversation_id",
+		"chat_id",
+		"thread_id",
+		"parent_id",
+	}
+
+	for _, key := range candidateKeys {
+		if value, ok := payload[key].(string); ok && strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+
+	if metadata, ok := payload["metadata"].(map[string]interface{}); ok {
+		for _, key := range candidateKeys {
+			if value, ok := metadata[key].(string); ok && strings.TrimSpace(value) != "" {
+				return strings.TrimSpace(value)
+			}
+		}
+	}
+
+	return ""
+}
+
+func collectPayloadMessages(payload map[string]interface{}, interfaceType string) []ChatMessage {
+	var messages []ChatMessage
+
+	appendMessage := func(role string, source string, value string) {
 		trimmed := strings.TrimSpace(value)
 		if trimmed != "" {
-			snippets = append(snippets, trimmed)
+			messages = append(messages, ChatMessage{
+				Role:    normalizeMessageRole(role),
+				Source:  normalizeMessageSource(source),
+				Content: trimmed,
+			})
 		}
 	}
 
@@ -278,23 +338,77 @@ func collectPayloadSnippets(payload map[string]interface{}, interfaceType string
 		if messages, ok := payload["messages"].([]interface{}); ok {
 			for _, message := range messages {
 				if msgMap, ok := message.(map[string]interface{}); ok {
-					appendSnippet(extractTextFromContent(msgMap["content"]))
+					role, _ := msgMap["role"].(string)
+					appendMessage(role, "request", extractTextFromContent(msgMap["content"]))
 				}
 			}
 		}
 	case "openai_response":
-		appendSnippet(extractTextFromContent(payload["input"]))
+		appendOpenAIResponseMessages(&messages, payload["input"])
 	case "gemini":
 		if contents, ok := payload["contents"].([]interface{}); ok {
 			for _, content := range contents {
 				if contentMap, ok := content.(map[string]interface{}); ok {
-					appendSnippet(extractTextFromContent(contentMap["parts"]))
+					role, _ := contentMap["role"].(string)
+					appendMessage(role, "request", extractTextFromContent(contentMap["parts"]))
 				}
 			}
 		}
 	}
 
-	return snippets
+	return messages
+}
+
+func appendOpenAIResponseMessages(messages *[]ChatMessage, raw interface{}) {
+	appendMessage := func(role string, value string) {
+		trimmed := strings.TrimSpace(value)
+		if trimmed != "" {
+			*messages = append(*messages, ChatMessage{
+				Role:    normalizeMessageRole(role),
+				Source:  "request",
+				Content: trimmed,
+			})
+		}
+	}
+
+	switch typed := raw.(type) {
+	case string:
+		appendMessage("user", typed)
+	case []interface{}:
+		for _, item := range typed {
+			switch itemMap := item.(type) {
+			case map[string]interface{}:
+				role, _ := itemMap["role"].(string)
+				if role == "" {
+					role = "user"
+				}
+				appendMessage(role, extractTextFromContent(itemMap["content"]))
+				if text, ok := itemMap["text"].(string); ok {
+					appendMessage(role, text)
+				}
+			case string:
+				appendMessage("user", itemMap)
+			}
+		}
+	}
+}
+
+func normalizeMessageRole(role string) string {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "system", "user", "assistant", "tool":
+		return strings.ToLower(strings.TrimSpace(role))
+	default:
+		return "user"
+	}
+}
+
+func normalizeMessageSource(source string) string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "request", "model", "import":
+		return strings.ToLower(strings.TrimSpace(source))
+	default:
+		return "request"
+	}
 }
 
 func extractTextFromContent(raw interface{}) string {
@@ -316,8 +430,26 @@ func extractTextFromContent(raw interface{}) string {
 				if inputText, ok := typed["input_text"].(string); ok && strings.TrimSpace(inputText) != "" {
 					parts = append(parts, inputText)
 				}
+				if outputText, ok := typed["output_text"].(string); ok && strings.TrimSpace(outputText) != "" {
+					parts = append(parts, outputText)
+				}
 				if inner, ok := typed["content"]; ok {
 					if extracted := extractTextFromContent(inner); strings.TrimSpace(extracted) != "" {
+						parts = append(parts, extracted)
+					}
+				}
+				if delta, ok := typed["delta"]; ok {
+					if extracted := extractTextFromContent(delta); strings.TrimSpace(extracted) != "" {
+						parts = append(parts, extracted)
+					}
+				}
+				if part, ok := typed["part"]; ok {
+					if extracted := extractTextFromContent(part); strings.TrimSpace(extracted) != "" {
+						parts = append(parts, extracted)
+					}
+				}
+				if contentBlock, ok := typed["content_block"]; ok {
+					if extracted := extractTextFromContent(contentBlock); strings.TrimSpace(extracted) != "" {
 						parts = append(parts, extracted)
 					}
 				}
@@ -327,6 +459,39 @@ func extractTextFromContent(raw interface{}) string {
 	case map[string]interface{}:
 		if text, ok := value["text"].(string); ok {
 			return text
+		}
+		if outputText, ok := value["output_text"].(string); ok {
+			return outputText
+		}
+		if delta, ok := value["delta"]; ok {
+			if extracted := extractTextFromContent(delta); strings.TrimSpace(extracted) != "" {
+				return extracted
+			}
+		}
+		if part, ok := value["part"]; ok {
+			if extracted := extractTextFromContent(part); strings.TrimSpace(extracted) != "" {
+				return extracted
+			}
+		}
+		if contentBlock, ok := value["content_block"]; ok {
+			if extracted := extractTextFromContent(contentBlock); strings.TrimSpace(extracted) != "" {
+				return extracted
+			}
+		}
+		if item, ok := value["item"]; ok {
+			if extracted := extractTextFromContent(item); strings.TrimSpace(extracted) != "" {
+				return extracted
+			}
+		}
+		if output, ok := value["output"]; ok {
+			if extracted := extractTextFromContent(output); strings.TrimSpace(extracted) != "" {
+				return extracted
+			}
+		}
+		if input, ok := value["input"]; ok {
+			if extracted := extractTextFromContent(input); strings.TrimSpace(extracted) != "" {
+				return extracted
+			}
 		}
 		if content, ok := value["content"]; ok {
 			return extractTextFromContent(content)
@@ -358,7 +523,8 @@ func inspectResponseBody(rawBody []byte, contentType string, interfaceType strin
 }
 
 func extractStreamingResponseInsight(rawBody []byte, interfaceType string) ChatResponseInsight {
-	var payloads []map[string]interface{}
+	combined := ChatResponseInsight{}
+	var outputs []string
 
 	for _, line := range strings.Split(string(rawBody), "\n") {
 		line = strings.TrimSpace(line)
@@ -374,17 +540,7 @@ func extractStreamingResponseInsight(rawBody []byte, interfaceType string) ChatR
 		if err := json.Unmarshal([]byte(data), &payload); err != nil {
 			continue
 		}
-		payloads = append(payloads, payload)
-	}
-
-	if len(payloads) == 0 {
-		return ChatResponseInsight{}
-	}
-
-	combined := ChatResponseInsight{}
-	var outputs []string
-	for _, payload := range payloads {
-		item := extractResponseInsightFromPayload(payload, interfaceType)
+		item := extractStreamingPayloadInsight(payload, interfaceType)
 		if combined.Model == "" && item.Model != "" {
 			combined.Model = item.Model
 		}
@@ -392,16 +548,35 @@ func extractStreamingResponseInsight(rawBody []byte, interfaceType string) ChatR
 			outputs = append(outputs, item.Output)
 		}
 	}
-	combined.Output = strings.TrimSpace(strings.Join(outputs, " "))
+
+	if combined.Model == "" && len(outputs) == 0 {
+		return ChatResponseInsight{}
+	}
+
+	combined.Output = normalizeWhitespace(strings.Join(outputs, " "))
 	return combined
+}
+
+func extractStreamingPayloadInsight(payload map[string]interface{}, interfaceType string) ChatResponseInsight {
+	switch interfaceType {
+	case "claude":
+		return extractClaudeStreamingOutput(payload)
+	case "openai_response":
+		return extractOpenAIResponsesStreamingOutput(payload)
+	default:
+		insight := extractResponseInsightFromPayload(payload, interfaceType)
+		if strings.TrimSpace(insight.Output) == "" {
+			insight.Output = extractGenericStreamingOutput(payload)
+		}
+		return insight
+	}
 }
 
 func extractResponseInsightFromPayload(payload map[string]interface{}, interfaceType string) ChatResponseInsight {
 	insight := ChatResponseInsight{}
 
-	if model, ok := payload["model"].(string); ok && strings.TrimSpace(model) != "" {
-		insight.Model = strings.TrimSpace(model)
-	}
+	insight.Model = extractModelFromPayload(payload)
+	insight.PromptTokens, insight.CompletionTokens, insight.TotalTokens = extractUsageFromPayload(payload)
 
 	switch interfaceType {
 	case "openai_api":
@@ -415,6 +590,56 @@ func extractResponseInsightFromPayload(payload map[string]interface{}, interface
 	}
 
 	return insight
+}
+
+func extractUsageFromPayload(payload map[string]interface{}) (int, int, int) {
+	if payload == nil {
+		return 0, 0, 0
+	}
+
+	usage, ok := payload["usage"].(map[string]interface{})
+	if !ok {
+		if responseObj, ok := payload["response"].(map[string]interface{}); ok {
+			return extractUsageFromPayload(responseObj)
+		}
+		return 0, 0, 0
+	}
+
+	prompt := firstPositiveInt(
+		usage["prompt_tokens"],
+		usage["input_tokens"],
+	)
+	completion := firstPositiveInt(
+		usage["completion_tokens"],
+		usage["output_tokens"],
+	)
+	total := firstPositiveInt(
+		usage["total_tokens"],
+	)
+	if total == 0 && (prompt > 0 || completion > 0) {
+		total = prompt + completion
+	}
+	return prompt, completion, total
+}
+
+func firstPositiveInt(values ...interface{}) int {
+	for _, value := range values {
+		switch typed := value.(type) {
+		case float64:
+			if typed > 0 {
+				return int(typed)
+			}
+		case int:
+			if typed > 0 {
+				return typed
+			}
+		case int64:
+			if typed > 0 {
+				return int(typed)
+			}
+		}
+	}
+	return 0
 }
 
 func extractOpenAIChatOutput(payload map[string]interface{}) string {
@@ -465,6 +690,139 @@ func extractOpenAIResponseOutput(payload map[string]interface{}) string {
 
 func extractClaudeOutput(payload map[string]interface{}) string {
 	return extractTextFromContent(payload["content"])
+}
+
+func extractClaudeStreamingOutput(payload map[string]interface{}) ChatResponseInsight {
+	insight := ChatResponseInsight{}
+
+	if message, ok := payload["message"].(map[string]interface{}); ok {
+		if model := extractModelFromPayload(message); strings.TrimSpace(model) != "" {
+			insight.Model = model
+		}
+		if content := extractTextFromContent(message["content"]); strings.TrimSpace(content) != "" {
+			insight.Output = content
+			return insight
+		}
+	}
+
+	if model := extractModelFromPayload(payload); strings.TrimSpace(model) != "" {
+		insight.Model = model
+	}
+
+	if delta, ok := payload["delta"].(map[string]interface{}); ok {
+		if text, ok := delta["text"].(string); ok && strings.TrimSpace(text) != "" {
+			insight.Output = text
+			return insight
+		}
+	}
+
+	if contentBlock, ok := payload["content_block"].(map[string]interface{}); ok {
+		if text := extractTextFromContent(contentBlock); strings.TrimSpace(text) != "" {
+			insight.Output = text
+			return insight
+		}
+	}
+
+	if content := extractTextFromContent(payload["content"]); strings.TrimSpace(content) != "" {
+		insight.Output = content
+		return insight
+	}
+
+	if text := extractGenericStreamingOutput(payload); strings.TrimSpace(text) != "" {
+		insight.Output = text
+	}
+	return insight
+}
+
+func extractOpenAIResponsesStreamingOutput(payload map[string]interface{}) ChatResponseInsight {
+	insight := ChatResponseInsight{}
+
+	if model := extractModelFromPayload(payload); strings.TrimSpace(model) != "" {
+		insight.Model = model
+	}
+
+	if delta, ok := payload["delta"].(string); ok && strings.TrimSpace(delta) != "" {
+		insight.Output = delta
+		return insight
+	}
+	if text, ok := payload["text"].(string); ok && strings.TrimSpace(text) != "" {
+		insight.Output = text
+		return insight
+	}
+
+	if part, ok := payload["part"].(map[string]interface{}); ok {
+		if text := extractTextFromContent(part); strings.TrimSpace(text) != "" {
+			insight.Output = text
+			return insight
+		}
+	}
+
+	if item, ok := payload["item"].(map[string]interface{}); ok {
+		if text := extractTextFromContent(item); strings.TrimSpace(text) != "" {
+			insight.Output = text
+			return insight
+		}
+	}
+
+	if responseObj, ok := payload["response"].(map[string]interface{}); ok {
+		if text := extractTextFromContent(responseObj["output"]); strings.TrimSpace(text) != "" {
+			insight.Output = text
+			return insight
+		}
+		if text, ok := responseObj["output_text"].(string); ok && strings.TrimSpace(text) != "" {
+			insight.Output = strings.TrimSpace(text)
+			return insight
+		}
+	}
+
+	if text := extractGenericStreamingOutput(payload); strings.TrimSpace(text) != "" {
+		insight.Output = text
+		return insight
+	}
+
+	return extractResponseInsightFromPayload(payload, "openai_response")
+}
+
+func extractGenericStreamingOutput(payload map[string]interface{}) string {
+	candidates := []interface{}{
+		payload["delta"],
+		payload["text"],
+		payload["content"],
+		payload["part"],
+		payload["item"],
+		payload["message"],
+		payload["content_block"],
+		payload["response"],
+	}
+
+	for _, candidate := range candidates {
+		if text := extractTextFromContent(candidate); strings.TrimSpace(text) != "" {
+			return text
+		}
+	}
+
+	return ""
+}
+
+func extractModelFromPayload(payload map[string]interface{}) string {
+	if payload == nil {
+		return ""
+	}
+
+	if model, ok := payload["model"].(string); ok && strings.TrimSpace(model) != "" {
+		return strings.TrimSpace(model)
+	}
+
+	candidates := []string{"response", "message", "item", "part"}
+	for _, key := range candidates {
+		if nested, ok := payload[key].(map[string]interface{}); ok {
+			if model := extractModelFromPayload(nested); strings.TrimSpace(model) != "" {
+				return model
+			}
+		}
+	}
+
+	return ""
 }
 
 func extractGeminiOutput(payload map[string]interface{}) string {

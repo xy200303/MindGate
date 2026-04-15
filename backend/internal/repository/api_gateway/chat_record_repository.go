@@ -31,7 +31,7 @@ func (r *ChatRecordRepository) ListByUserID(userID uint, interfaceID uint, keywo
 	if trimmed := strings.TrimSpace(keyword); trimmed != "" {
 		likeKeyword := "%" + trimmed + "%"
 		query = query.Where(
-			"request_path ILIKE ? OR model ILIKE ? OR user_input ILIKE ? OR model_output ILIKE ? OR error_message ILIKE ?",
+			"chat_session_id ILIKE ? OR model ILIKE ? OR content ILIKE ? OR model_output ILIKE ? OR error_message ILIKE ?",
 			likeKeyword,
 			likeKeyword,
 			likeKeyword,
@@ -48,4 +48,29 @@ func (r *ChatRecordRepository) ListByUserID(userID uint, interfaceID uint, keywo
 	var items []entities.ChatRecord
 	err := query.Order("id desc").Offset((page - 1) * pageSize).Limit(pageSize).Find(&items).Error
 	return items, total, err
+}
+
+func (r *ChatRecordRepository) ListRecentByUserInterface(userID uint, interfaceID uint, limit int) ([]entities.ChatRecord, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+
+	var items []entities.ChatRecord
+	err := r.db.
+		Where("user_id = ? AND user_interface_id = ?", userID, interfaceID).
+		Order("id desc").
+		Limit(limit).
+		Find(&items).Error
+	if err != nil {
+		return nil, err
+	}
+
+	for left, right := 0, len(items)-1; left < right; left, right = left+1, right-1 {
+		items[left], items[right] = items[right], items[left]
+	}
+	return items, nil
+}
+
+func (r *ChatRecordRepository) Update(item *entities.ChatRecord) error {
+	return r.db.Save(item).Error
 }

@@ -34,7 +34,7 @@ export default defineConfig({
     { path: '/profile', component: '@/pages/profile/index' },
     { path: '/profile/interfaces', component: '@/pages/profile/interfaces' },
     { path: '/profile/gateway-logs', component: '@/pages/profile/gateway-logs' },
-    { path: '/profile/chat-records', component: '@/pages/profile/chat-records' },
+    { path: '/profile/conversations', component: '@/pages/profile/conversations' },
     { path: '/admin', component: '@/pages/admin' },
     { path: '/admin/home', component: '@/pages/admin/home' },
     { path: '/admin/system/users', component: '@/pages/admin/system/users' },
